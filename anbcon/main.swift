@@ -1,30 +1,27 @@
 import Darwin
 import Foundation
 
-func noteLabel(_ note: NotesClient.Note) -> String {
+func noteLabel(_ note: NotesClient.Note, disambiguator: String? = nil) -> String {
     let title = singleLine(note.title)
     let folder = singleLine(note.folder)
-    return "\(title.isEmpty ? "(untitled)" : title) — \(folder.isEmpty ? "(unknown folder)" : folder)"
+    let account = singleLine(note.account)
+    let location = [account, folder].filter { !$0.isEmpty }.joined(separator: " / ")
+    var label = title.isEmpty ? "(untitled)" : title
+    if let disambiguator { label += " \(singleLine(disambiguator))" }
+    return location.isEmpty ? label : "\(label) — \(location)"
 }
 
-func selectNote(from notes: [NotesClient.Note], using client: NotesClient) -> NotesClient.Note? {
+func selectNote(from candidates: [NotesClient.Note], limit: Int? = nil) -> NotesClient.Note? {
+    let notes = candidates.prefix(limit ?? candidates.count)
     guard !notes.isEmpty else {
         diagnostic("Apple Notes returned no notes.")
         return nil
     }
 
     diagnostic("Choose a note:")
-    let labels = notes.map(noteLabel)
-    let groups = Dictionary(grouping: labels, by: { $0 })
-    for (index, label) in labels.enumerated() {
-        let note = notes[index]
-        if let group = groups[label], group.count > 1 {
-            let metadata = (try? client.disambiguation(noteID: note.id)) ?? []
-            let details = metadata.map(singleLine).filter { !$0.isEmpty } + [singleLine(note.id)]
-            diagnostic("\(index + 1)) \(label) — \(details.joined(separator: " · "))")
-        } else {
-            diagnostic("\(index + 1)) \(label)")
-        }
+    let labels = NotesClient.titleDisambiguators(candidates)
+    for (index, note) in notes.enumerated() {
+        diagnostic("\(index + 1)) \(noteLabel(note, disambiguator: labels[note.address]))")
     }
 
     while true {
@@ -43,11 +40,102 @@ func singleLine(_ value: String) -> String {
     value.components(separatedBy: .controlCharacters.union(.newlines)).joined(separator: " ")
 }
 
+func compactNoteRows(_ notes: ArraySlice<NotesClient.Note>, codes: [NotesClient.Address: String]) throws
+    -> [(code: String, line: String, note: NotesClient.Note)] {
+    let locale = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", nil)
+    let previousLocale = locale.flatMap { uselocale($0) }
+    defer { if let previousLocale { _ = uselocale(previousLocale) }; if let locale { _ = freelocale(locale) } }
+    func cells(_ value: String) -> Int {
+        value.reduce(into: 0) { total, character in
+            let scalars = character.unicodeScalars
+            if scalars.contains(where: { $0.properties.isEmojiPresentation || $0.value == 0xFE0F || $0.value == 0x20E3 }) { total += 2; return }
+            let width = scalars.map { wcwidth(Int32($0.value)) }.max() ?? 0
+            total += width < 0 ? 1 : Int(width)
+        }
+    }
+    let dateFormat = DateFormatter()
+    dateFormat.locale = Locale(identifier: "en_US_POSIX")
+    dateFormat.dateFormat = "dd/MM/yy HH:mm"
+    let entries = try notes.map { note in
+        guard let code = NoteSelectionCodes.code(for: note, in: codes) else { throw NotesClient.NotesError.sourceUnavailable }
+        let title = note.title.isEmpty ? "(untitled)" : singleLine(note.title)
+        return (code: code, title: title, codeCells: cells(code), titleCells: cells(title), note: note)
+    }
+    let codeWidth = entries.map(\.codeCells).max() ?? 0
+    let titleWidth = entries.map(\.titleCells).max() ?? 0
+    return entries.map { code, title, codeCells, titleCells, note in
+        let codePadding = String(repeating: " ", count: codeWidth - codeCells + 2)
+        let date = note.creationDate.map { dateFormat.string(from: $0) } ?? ""
+        let location = [note.account, note.folder].filter { !$0.isEmpty }.map(singleLine).joined(separator: "/")
+        var line = "[id …\(code)]\(codePadding)\(title)"
+        if !date.isEmpty || !location.isEmpty {
+            line += String(repeating: " ", count: titleWidth - titleCells + 4) + date
+        }
+        if !location.isEmpty {
+            line += String(repeating: " ", count: max(0, 14 - date.count) + 5) + location
+        }
+        return (code, line, note)
+    }
+}
+
+func chooseWorkspaceNote(from notes: [NotesClient.Note]) throws -> NotesClient.Note? {
+    guard !notes.isEmpty else {
+        diagnostic("Apple Notes returned no notes.")
+        return nil
+    }
+    let rows = try compactNoteRows(notes[...], codes: NoteSelectionCodes.make(notes))
+    let choices = Dictionary(uniqueKeysWithValues: rows.map { ($0.code, $0.note) })
+    rows.forEach { diagnostic($0.line) }
+    while true {
+        diagnostic("Выбери заметку и впиши её ID (видимые символы). 0 — выход: ", terminator: "")
+        guard let code = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !code.isEmpty, code != "0" else { return nil }
+        if let note = choices[code] { return note }
+        diagnostic("Unknown note code. Enter only the code after … in [id …code].")
+    }
+}
+
+enum NoteSelectionError: LocalizedError {
+    case unresolvedCode
+    case workspaceAlreadyLinked
+
+    var errorDescription: String? {
+        switch self {
+        case .unresolvedCode: "No unique note for that code. Check --list-notes."
+        case .workspaceAlreadyLinked: "The workspace is already linked to another note."
+        }
+    }
+}
+
+func resolveNoteID(_ code: String, using client: NotesClient) throws -> NotesClient.Note {
+    let candidates = try client.listCandidates()
+    let codes = NoteSelectionCodes.make(candidates)
+    let matches = candidates.filter { $0.id == code || NoteSelectionCodes.code(for: $0, in: codes) == code }
+    guard matches.count == 1, let note = matches.first else { throw NoteSelectionError.unresolvedCode }
+    return note
+}
+
+func bindWorkspace(_ workspace: URL, code: String) throws {
+    let existing = try WorkspaceConfig.load(from: workspace)
+    let client = NotesClient()
+    let note = try resolveNoteID(code, using: client)
+    if let existing {
+        guard existing.noteID == note.id else { throw NoteSelectionError.workspaceAlreadyLinked }
+        let address = existing.accountID == nil ? try client.metadata(existing.address).address : existing.address
+        let selected = note.accountID == nil ? try client.metadata(note.address).address : note.address
+        guard address == selected else { throw NoteSelectionError.workspaceAlreadyLinked }
+        return
+    }
+    let address = note.accountID == nil ? try client.metadata(note.address).address : note.address
+    if note.accountID != nil { _ = try client.candidate(address) }
+    try WorkspaceConfig(address: address).save(in: workspace)
+}
+
 func diagnostic(_ message: String, terminator: String = "\n") {
     FileHandle.standardError.write(Data((message + terminator).utf8))
 }
 
-func selectNote(matching title: String, from notes: [NotesClient.Note], using client: NotesClient) -> NotesClient.Note? {
+func selectNote(matching title: String, from notes: [NotesClient.Note]) -> NotesClient.Note? {
     let matches = notes.filter { $0.title.range(of: title, options: [.caseInsensitive, .literal]) != nil }
     let exact = matches.filter { $0.title.compare(title, options: [.caseInsensitive, .literal]) == .orderedSame }
     let choices = exact.isEmpty ? matches : exact
@@ -60,7 +148,7 @@ func selectNote(matching title: String, from notes: [NotesClient.Note], using cl
     if choices.count > limit {
         diagnostic("Showing \(limit) of \(choices.count) matching titles. Refine the title for more specific results.")
     }
-    return selectNote(from: Array(choices.prefix(limit)), using: client)
+    return selectNote(from: choices, limit: limit)
 }
 
 func openFigureInPreview(_ file: URL) {
@@ -130,14 +218,14 @@ func runSnapshotAction(_ action: CLIArguments.SnapshotAction, in workspace: URL)
     guard let config = try WorkspaceConfig.load(from: workspace) else {
         throw SnapshotStore.StoreError.workspaceNotConfigured
     }
-    let store = SnapshotStore(workspace: workspace, noteID: config.noteID)
+    let store = SnapshotStore(workspace: workspace, address: config.address)
     if action == .markReviewed {
         let snapshot = try store.markReviewed()
         print("Marked reviewed: \(ISO8601DateFormatter().string(from: snapshot.capturedAt))")
         return
     }
     let reviewed = action == .diff ? try store.load(.reviewed) : nil
-    let body = try NotesClient().readBody(noteID: config.noteID)
+    let body = try NotesClient().readBody(config.address)
     let document = NotesHTMLParser().parse(body, fingerprintingPNGs: true)
     let current = try store.saveCurrent(document)
     if let reviewed {
@@ -149,20 +237,22 @@ func runSnapshotAction(_ action: CLIArguments.SnapshotAction, in workspace: URL)
 
 func runHTMLExport(from source: CLIArguments.Source, in directory: URL) throws {
     let notes = NotesClient()
-    let noteID: String
+    let address: NotesClient.Address
     switch source {
     case .workspace(let workspace):
         guard let config = try WorkspaceConfig.load(from: workspace) else {
             throw HTMLExporter.ExportError.missingWorkspace
         }
-        noteID = config.noteID
+        address = config.address
     case .noteTitle(let requestedTitle):
-        guard let selection = try selectNote(matching: requestedTitle, from: notes.listNotes(), using: notes) else {
+        guard let selection = try selectNote(matching: requestedTitle, from: notes.listCandidates()) else {
             return
         }
-        noteID = selection.id
+        address = selection.address
+    case .noteCode(let code):
+        address = try resolveNoteID(code, using: notes).address
     }
-    let note = try notes.readForExport(noteID: noteID)
+    let note = try notes.readForExport(address)
     let file = try HTMLExporter.destination(for: note.title, in: directory)
     var existing: HTMLExporter.ExistingFilePolicy = .refuse
     if FileManager.default.fileExists(atPath: file.path) {
@@ -174,12 +264,39 @@ func runHTMLExport(from source: CLIArguments.Source, in directory: URL) throws {
         }
         existing = .replace
     }
-    let result = try HTMLExporter.export(note.body, title: note.title, to: file, existing: existing, noteID: noteID)
+    let result = try HTMLExporter.export(note.body, title: note.title, to: file, existing: existing, noteID: address.exportIdentity)
     if !result.unavailableFigures.isEmpty {
         let labels = result.unavailableFigures.map(BookDocument.figureLabel).joined(separator: ", ")
         diagnostic("No readable embedded PNG for figure(s) \(labels). Placeholders were exported.")
     }
     print(result.file.path)
+}
+
+func showNotesList(accountID: String?, limit: Int?, offset: Int, details: Bool) throws {
+    let client = NotesClient()
+    func bounds(_ count: Int) -> Range<Int> {
+        let start = min(offset, count)
+        return start..<(start + min(limit ?? count, count - start))
+    }
+    let notes = try client.listCompactNotes(accountID: accountID, includePaths: details)
+    let universe = accountID == nil ? notes : try client.listCandidates()
+    let total = notes.count
+    let page = bounds(total)
+    let rows = try compactNoteRows(notes[page], codes: NoteSelectionCodes.make(universe))
+    if details { print("Total notes: \(total).") }
+    for row in rows {
+        print(row.line)
+        guard details else { continue }
+        print("  Folder: \(row.note.folderPath.map(singleLine).joined(separator: " / "))")
+        print("  ID: \(singleLine(row.note.id))")
+        if let id = row.note.accountID { print("  Account ID: \(singleLine(id))") }
+    }
+    guard limit != nil else { return }
+    if page.upperBound < total {
+        diagnostic("More notes: continue with --offset \(page.upperBound).")
+    } else if page.isEmpty, offset > 0 {
+        diagnostic("No notes after offset \(offset).")
+    }
 }
 
 func runNotesSearch(
@@ -192,16 +309,17 @@ func runNotesSearch(
         guard let config = try WorkspaceConfig.load(from: workspace) else {
             throw SnapshotStore.StoreError.workspaceNotConfigured
         }
-        let title = try notes.readTitle(noteID: config.noteID)
-        candidates = [NotesClient.Note(id: config.noteID, title: title, folder: "")]
+        candidates = [try notes.candidate(config.address)]
     case .noteTitle(let title):
-        guard let selected = try selectNote(matching: title, from: notes.listNotes(), using: notes) else { return }
+        guard let selected = try selectNote(matching: title, from: notes.listCandidates()) else { return }
         candidates = [selected]
+    case .noteCode(let code):
+        candidates = [try resolveNoteID(code, using: notes)]
     case nil:
-        candidates = try notes.listNotes()
+        candidates = try notes.listCandidates()
     }
 
-    let report = try NotesSearch.search(candidates, request: request, readBody: notes.readBody(noteID:))
+    let report = try NotesSearch.search(candidates, request: request, readBody: notes.readBody)
     let field = request.field == .title ? "Titles" : "Note bodies"
     print("\(field) checked: \(report.checked)/\(report.total). Matched notes: \(report.matches.count).")
     if !report.failures.isEmpty {
@@ -212,11 +330,12 @@ func runNotesSearch(
     }
     let page = report.matches.dropFirst(offset).prefix(limit)
     if page.isEmpty && !report.matches.isEmpty { diagnostic("No matched notes after offset \(offset).") }
+    let labels = NotesClient.titleDisambiguators(report.matches.map(\.note))
     for match in page {
-        let title = singleLine(match.note.title)
-        let folder = singleLine(match.note.folder)
-        print("\n\(folder.isEmpty ? title : "\(title) — \(folder)")")
-        print("  ID: \(singleLine(match.note.id))")
+        let note = match.note
+        print("\n\(noteLabel(note, disambiguator: labels[note.address]))")
+        print("  ID: \(singleLine(note.id))")
+        if let accountID = note.accountID { print("  Account ID: \(singleLine(accountID))") }
         print("  Matching \(request.field == .title ? "titles" : "passages"): \(match.count)")
         if source != nil, !match.chapters.isEmpty {
             let counts = match.chapters.map { "\(singleLine($0.title)): \($0.count)" }
@@ -243,7 +362,7 @@ func runNotesSearch(
 
 func showSearchContext(reference: String, radius: Int) throws {
     let notes = NotesClient()
-    let context = try NotesSearch.readContext(reference, radius: radius, readNote: notes.readForExport(noteID:))
+    let context = try NotesSearch.readContext(reference, radius: radius, readNote: notes.readForExport)
     print(singleLine(context.title))
     if let chapter = context.chapter { print(singleLine(chapter)) }
     for (index, line) in context.lines.enumerated() {
@@ -261,14 +380,21 @@ func run(_ invocation: CLIArguments.Invocation) throws {
         print(CLIArguments.usage)
     case .mcp:
         try MCPServer().serve()
+    case .requestNotesAccess:
+        try NotesAutomation.requestAccess()
+        print(NotesAutomation.successMessage)
     case .snapshots(let workspace, let action):
         try runSnapshotAction(action, in: workspace)
     case .exportHTML(let source, let directory):
         try runHTMLExport(from: source, in: directory)
+    case .listNotes(let accountID, let limit, let offset, let details):
+        try showNotesList(accountID: accountID, limit: limit, offset: offset, details: details)
     case .searchNotes(let source, let request, let limit, let offset):
         try runNotesSearch(source: source, request: request, limit: limit, offset: offset)
     case .notesContext(let reference, let radius):
         try showSearchContext(reference: reference, radius: radius)
+    case .bind(let workspace, let code):
+        try bindWorkspace(workspace, code: code)
     case .run(.workspace(let workspace), let action):
         let notes = NotesClient()
         if let config = try WorkspaceConfig.load(from: workspace) {
@@ -277,24 +403,30 @@ func run(_ invocation: CLIArguments.Invocation) throws {
                 print("Workspace configured: \(workspace.path)")
                 print("Use -r to read the saved note.")
             case .read, .image, .search, .wordCount, .stats:
-                let body = try notes.readBody(noteID: config.noteID)
+                let body = try notes.readBody(config.address)
                 try showNote(body, action: action, workspace: workspace)
             }
             return
         }
 
-        let choices = try notes.listNotes()
-        guard let selection = selectNote(from: choices, using: notes) else { return }
-        let body = try notes.readBody(noteID: selection.id)
-        try WorkspaceConfig(noteID: selection.id).save(in: workspace)
+        let choices = try notes.listCompactNotes()
+        guard let selection = try chooseWorkspaceNote(from: choices) else { return }
+        let address = selection.address
+        let body = try notes.readBody(address)
+        try WorkspaceConfig(address: address).save(in: workspace)
         if case .setup = action {
             print("Saved workspace: \(workspace.path)")
         }
         try showNote(body, action: action, workspace: workspace)
     case .run(.noteTitle(let title), let action):
         let notes = NotesClient()
-        guard let selection = try selectNote(matching: title, from: notes.listNotes(), using: notes) else { return }
-        let body = try notes.readBody(noteID: selection.id)
+        guard let selection = try selectNote(matching: title, from: notes.listCandidates()) else { return }
+        let body = try notes.readBody(selection.address)
+        try showNote(body, action: action)
+    case .run(.noteCode(let code), let action):
+        let notes = NotesClient()
+        let selection = try resolveNoteID(code, using: notes)
+        let body = try notes.readBody(selection.address)
         try showNote(body, action: action)
     }
 }
@@ -311,7 +443,7 @@ func linkedWorkspace(in invocation: CLIArguments.Invocation) -> URL? {
     }
 }
 
-func offerToTrashWorkspace(_ workspace: URL, linkedTo noteID: String) {
+func offerToTrashWorkspace(_ workspace: URL, linkedTo address: NotesClient.Address) {
     guard isatty(STDIN_FILENO) == 1 else { return }
     let manager = FileManager.default
 
@@ -330,7 +462,7 @@ func offerToTrashWorkspace(_ workspace: URL, linkedTo noteID: String) {
         let file = workspace.appendingPathComponent("config.json")
         guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
               values.isRegularFile == true, values.isSymbolicLink == false else { return false }
-        return (try? WorkspaceConfig.load(from: workspace))?.noteID == noteID
+        return (try? WorkspaceConfig.load(from: workspace))?.address == address
     }
 
     guard isLinkedWorkspace() else { return }
@@ -355,10 +487,10 @@ do {
     let invocation = try CLIArguments.parse(Array(CommandLine.arguments.dropFirst()))
     do {
         try run(invocation)
-    } catch NotesClient.NotesError.noteNotFound(let noteID) {
-        diagnostic("anbcon: \(NotesClient.NotesError.noteNotFound(noteID).localizedDescription)")
+    } catch NotesClient.NotesError.noteNotFound(let address) {
+        diagnostic("anbcon: \(NotesClient.NotesError.noteNotFound(address).localizedDescription)")
         if let workspace = linkedWorkspace(in: invocation) {
-            offerToTrashWorkspace(workspace, linkedTo: noteID)
+            offerToTrashWorkspace(workspace, linkedTo: address)
         }
         exit(1)
     }

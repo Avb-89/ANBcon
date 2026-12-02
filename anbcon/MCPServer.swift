@@ -8,7 +8,7 @@
 import Foundation
 
 final class MCPServer {
-    private let tools = MCPTools()
+    private let registry = ProjectRegistry()
     private let versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
     func serve() throws {
@@ -55,7 +55,7 @@ final class MCPServer {
             let arguments = params["arguments"] as? [String: Any] ?? [:]
             let meta = params["_meta"] as? [String: Any] ?? [:]
             do {
-                result = try tools.call(name, arguments, session: meta["ai.opencode/sessionID"] as? String)
+                result = try MCPTools(registry: registry).call(name, arguments, session: meta["ai.opencode/sessionID"] as? String)
             } catch {
                 result = ["isError": true, "content": [["type": "text", "text": error.localizedDescription]]]
             }
@@ -79,6 +79,7 @@ final class MCPServer {
     Use projects to select a project only when the user says they are working on it. Bind only when asked \
     to establish a project and the exact note and folder are clear. Selection does not load the note. \
     In a project chat, search only that project unless the user explicitly asks to search Notes beyond it. \
+    Use list_notes for a direct list without reading bodies; in a project chat, list beyond it only when asked. \
     Without a project, one-off title/body searches are allowed and do not create or switch projects. \
     Prefer search and stats to reading whole notes. Inspect short evidence, then request context or page \
     text when required for a complete answer. An incomplete scan or no literal matches is not proof of \

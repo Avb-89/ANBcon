@@ -18,11 +18,15 @@ final class ProjectRegistry {
     struct Project {
         let id: String
         let workspace: URL
-        let noteID: String
+        let address: NotesClient.Address
         let title: String
+        let account: String?
 
         var payload: [String: Any] {
-            ["project": id, "workspace": workspace.path, "note_id": noteID, "title": title]
+            var result: [String: Any] = ["project": id, "workspace": workspace.path, "note_id": address.noteID, "title": title]
+            if let accountID = address.accountID { result["account_id"] = accountID }
+            if let account, !account.isEmpty { result["account"] = account }
+            return result
         }
     }
 
@@ -56,8 +60,7 @@ final class ProjectRegistry {
     var desktop: URL { home.appendingPathComponent("Desktop", isDirectory: true) }
 
     func list(notes: [NotesClient.Note]) throws -> [Project] {
-        var titles: [String: String] = [:]
-        for note in notes { titles[note.id] = note.title }
+        let byAddress = Dictionary(grouping: notes, by: \.address)
         var projects: [Project] = []
         let manager = FileManager.default
         for kind in Kind.allCases {
@@ -71,9 +74,12 @@ final class ProjectRegistry {
                 guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
                       values.isRegularFile == true, values.isSymbolicLink == false,
                       let config = try? WorkspaceConfig.load(from: directory) else { continue }
+                let candidates = byAddress[config.address]
+                let note = candidates?.count == 1 ? candidates?.first : nil
                 projects.append(Project(
                     id: "\(kind.rawValue):\(directory.lastPathComponent)", workspace: directory,
-                    noteID: config.noteID, title: titles[config.noteID] ?? directory.lastPathComponent
+                    address: config.address, title: note?.title ?? directory.lastPathComponent,
+                    account: note?.account
                 ))
             }
         }
@@ -114,7 +120,11 @@ final class ProjectRegistry {
         return try validate(project)
     }
 
-    func bind(note: NotesClient.Note, kind: Kind, folder: String) throws -> Project {
+    func bind(
+        note: NotesClient.Note, kind: Kind, folder: String,
+        resolveLegacy: (NotesClient.Address) throws -> NotesClient.Note
+    ) throws -> Project {
+        guard note.accountID != nil else { throw NotesClient.NotesError.invalidResponse }
         guard folder.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$"#, options: .regularExpression) != nil else {
             throw RegistryError.invalidFolder
         }
@@ -122,12 +132,17 @@ final class ProjectRegistry {
         let directory = root.appendingPathComponent(folder, isDirectory: true)
         try allowDirectory(root)
         try allowDirectory(directory)
+        let address: NotesClient.Address
         if let config = try WorkspaceConfig.load(from: directory) {
             guard config.noteID == note.id else { throw RegistryError.existingBinding }
+            let boundAddress = config.accountID == nil ? try resolveLegacy(config.address).address : config.address
+            guard boundAddress == note.address else { throw RegistryError.existingBinding }
+            address = config.address
         } else {
-            try WorkspaceConfig(noteID: note.id).save(in: directory)
+            try WorkspaceConfig(address: note.address).save(in: directory)
+            address = note.address
         }
-        return Project(id: "\(kind.rawValue):\(folder)", workspace: directory, noteID: note.id, title: note.title)
+        return Project(id: "\(kind.rawValue):\(folder)", workspace: directory, address: address, title: note.title, account: note.account)
     }
 
     private func validate(_ project: Project) throws -> Project {
@@ -136,7 +151,7 @@ final class ProjectRegistry {
               let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
               values.isRegularFile == true, values.isSymbolicLink == false,
               let config = try WorkspaceConfig.load(from: project.workspace),
-              config.noteID == project.noteID else { throw RegistryError.changedBinding }
+              config.address == project.address else { throw RegistryError.changedBinding }
         return project
     }
 

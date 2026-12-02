@@ -11,23 +11,6 @@ import Foundation
 
 final class MCPTools {
     private typealias Object = [String: Any]
-    private typealias Fields = [String: [String: Any]]
-
-    private struct Tool {
-        let name: String
-        let description: String
-        let fields: Fields
-        let required: [String]
-        let writes: Bool
-
-        var payload: Object {
-            [
-                "name": name, "description": description,
-                "inputSchema": ["type": "object", "properties": fields, "required": required, "additionalProperties": false],
-                "annotations": ["readOnlyHint": !writes, "destructiveHint": false, "openWorldHint": false]
-            ]
-        }
-    }
 
     private enum ToolError: LocalizedError {
         case argument(String)
@@ -45,81 +28,8 @@ final class MCPTools {
         }
     }
 
-    private static func string(_ description: String, _ values: [String]? = nil) -> Object {
-        var result: Object = ["type": "string", "description": description, "minLength": 1, "maxLength": 4000]
-        if let values { result["enum"] = values }
-        return result
-    }
-
-    private static func number(_ description: String, _ min: Int, _ max: Int) -> Object {
-        ["type": "integer", "description": description, "minimum": min, "maximum": max]
-    }
-
-    private static func bool(_ description: String) -> Object { ["type": "boolean", "description": description] }
-
-    private static let definitions: [Tool] = {
-        let project = string("Explicit project ID or unique name. Otherwise use this chat's selected project.")
-        let note = string("Exact note_id from search results. For one-off reads, takes the place of project.")
-        let source = ["project": project, "note_id": note]
-        let offset = number("Start at this offset (0-based). Use next_offset from the previous result.", 0, Int.max)
-        let limit = number("Maximum items to return.", 1, 20)
-        let chars = number("Maximum characters in this page (default 2500).", 1, 8000)
-        let revision = string("Revision from the previous page; required when offset is positive.")
-        let page = ["offset": offset, "chars": chars, "revision": revision]
-        func build(_ name: String, _ description: String, _ fields: Fields, required: [String] = [], writes: Bool = false) -> Tool {
-            Tool(name: name, description: description, fields: fields, required: required, writes: writes)
-        }
-        return [
-            build("projects", "Find configured workspaces in ~/.Book and ~/.WorkProject. Select only for an explicit work-on request; selection is per chat and does not load the note.", [
-                "query": string("A distinctive part of a note title, workspace folder name, or exact project ID."),
-                "select": bool("Select a unique match for this chat."),
-                "offset": offset, "limit": limit
-            ], writes: true),
-            build("bind_project", "Explicitly link a Notes result to a new or empty project folder and select it for this chat. Never use for one-off lookup; never rebind a different note.", [
-                "note_id": note, "kind": string("Project root.", ["book", "work"]),
-                "folder": string("One ASCII folder name (letters, digits, underscores or hyphens), no path.")
-            ], required: ["note_id", "kind", "folder"], writes: true),
-            build("search_notes", "Find literal matches without dumping notes. Scans the full chosen scope regardless of paging. Return summaries with counts, evidence, context references and coverage. No project is created or switched.", source.merging([
-                "scope": string("Default: project if selected, otherwise notes. Use notes or other_notes in a project chat only when explicitly requested.", ["project", "notes", "other_notes"]),
-                "field": string("Search titles without accessing bodies, or search parsed body text (default).", ["title", "body"]),
-                "groups": ["type": "array", "minItems": 1, "maxItems": 8, "items": string("Literal alternatives separated by |. All groups are required.")],
-                "near": number("Required groups may span this many consecutive text blocks in one section (default 1).", 1, 8),
-                "exact": bool("Require whole-word/phrase boundaries."),
-                "hit_offset": number("Pick a later excerpt within each matching note, starting at 0.", 0, Int.max),
-                "limit": limit, "offset": offset
-            ]) { _, new in new }, required: ["groups"]),
-            build("read_context", "Read original blocks around a search reference. For a title hit, reads opening blocks. Page long results by character offset.", page.merging([
-                "reference": string("Exact reference from search_notes."),
-                "radius": number("Blocks on each side (default 2).", 0, 8)
-            ]) { _, new in new }, required: ["reference"]),
-            build("read_note", "Read a chapter or page of original text when short evidence is insufficient. Text is paged and images are not included.", source.merging(page.merging([
-                "chapter": string("Chapter number or full heading. Omit to page the entire note.")
-            ]) { _, new in new }) { _, new in new }),
-            build("stats", "Count words, chapters with and without text, and figures in a note or chapter. Does not return book text.", source.merging([
-                "chapter": string("Optional chapter number or heading.")
-            ]) { _, new in new }),
-            build("count_matches", "Count literal occurrences of a single term in one note or chapter. Returns a number, not sentences or excerpts.", source.merging([
-                "query": string("Literal text to count."),
-                "chapter": string("Optional chapter number or heading."),
-                "exact": bool("Require whole-word/phrase boundaries.")
-            ]) { _, new in new }, required: ["query"]),
-            build("figure", "Extract one PNG. Return it as an image, save it in the project, or both. No GUI launched.", source.merging([
-                "number": number("Figure number starting at 1.", 1, Int.max),
-                "save": bool("Save to the workspace's images folder."),
-                "inline": bool("Return PNG as MCP image (default true).")
-            ]) { _, new in new }, required: ["number"], writes: true),
-            build("review", "Capture, compare, or mark the saved snapshot reviewed. Diff refreshes the current snapshot, not the reviewed baseline. Mark reviewed only on the user's instruction.", page.merging([
-                "project": project,
-                "action": string("Snapshot operation.", ["capture", "diff", "mark_reviewed"])
-            ]) { _, new in new }, required: ["action"], writes: true),
-            build("export_html", "Write standalone HTML and return its path. Updates a previous export of the same note in place, without numbered copies. Other existing files are not replaced.", source.merging([
-                "destination": string("Workspace (default for a project) or Desktop. Required for a one-off note.", ["workspace", "desktop"])
-            ]) { _, new in new }, writes: true)
-        ]
-    }()
-
-    static var catalog: [[String: Any]] { definitions.map(\.payload) }
-    static var names: Set<String> { Set(definitions.map(\.name)) }
+    static var catalog: [[String: Any]] { MCPToolCatalog.definitions.map(\.payload) }
+    static var names: Set<String> { Set(MCPToolCatalog.definitions.map(\.name)) }
 
     private let registry: ProjectRegistry
     private let notes = NotesClient()
@@ -129,33 +39,38 @@ final class MCPTools {
     func call(_ name: String, _ values: [String: Any], session: String?) throws -> [String: Any] {
         let a = try Arguments(name, values)
         switch name {
+        case "authorize_notes":
+            try NotesAutomation.requestAccess()
+            return try reply(["authorized": true, "message": NotesAutomation.successMessage])
         case "projects": return try reply(projects(a, session))
         case "bind_project":
-            let id = a.text("note_id")!
-            let title = try notes.readTitle(noteID: id)
+            let note = try notes.metadata(.init(noteID: a.text("note_id")!, accountID: a.text("account_id")))
             let kind = ProjectRegistry.Kind(rawValue: a.text("kind")!)!
             let project = try registry.bind(
-                note: .init(id: id, title: title, folder: ""), kind: kind, folder: a.text("folder")!
+                note: note, kind: kind, folder: a.text("folder")!, resolveLegacy: notes.metadata
             )
             registry.select(project, for: session)
             return try reply(["binding": project.payload, "selected_for_chat": session != nil])
+        case "list_notes": return try reply(listNotes(a, session))
         case "search_notes": return try reply(search(a, session))
         case "read_context":
-            let context = try NotesSearch.readContext(a.text("reference")!, radius: a.int("radius", 2), readNote: notes.readForExport(noteID:))
+            let context = try NotesSearch.readContext(a.text("reference")!, radius: a.int("radius", 2), readNote: notes.readForExport)
             var metadata: Object = ["title": clip(context.title)]
             if let chapter = context.chapter { metadata["chapter"] = clip(chapter) }
             if let first = context.firstBlockNumber { metadata["first_block"] = first }
             return try reply(textPage(context.lines.joined(separator: "\n"), arguments: a, metadata: metadata))
         case "read_note":
             let source = try target(a, session)
-            let note = try notes.readForExport(noteID: source.id)
+            let note = try notes.readForExport(source.address)
             let book = NotesHTMLParser().parse(note.body)
             let sections = try BookSearch.selectSections(from: book, chapter: a.text("chapter"))
             let text = sections.flatMap(\.blocks).map(\.plainText).joined(separator: "\n")
-            return try reply(textPage(text, arguments: a, metadata: ["title": clip(note.title), "note_id": source.id]))
+            var metadata: Object = ["title": clip(note.title), "note_id": source.address.noteID]
+            if let accountID = source.address.accountID { metadata["account_id"] = accountID }
+            return try reply(textPage(text, arguments: a, metadata: metadata))
         case "stats":
             let source = try target(a, session)
-            let book = NotesHTMLParser().parse(try notes.readBody(noteID: source.id))
+            let book = NotesHTMLParser().parse(try notes.readBody(source.address))
             let chapter = a.text("chapter")
             let words = try BookSearch.countWords(in: book, chapter: chapter)
             if let chapter {
@@ -174,7 +89,7 @@ final class MCPTools {
             ])
         case "count_matches":
             let source = try target(a, session)
-            let book = NotesHTMLParser().parse(try notes.readBody(noteID: source.id))
+            let book = NotesHTMLParser().parse(try notes.readBody(source.address))
             let result = try BookSearch.search(book, request: .init(
                 query: a.text("query")!, chapter: a.text("chapter"), exact: a.flag("exact"),
                 countOnly: true, limit: nil, offset: 0
@@ -188,23 +103,41 @@ final class MCPTools {
     }
 
     private func project(_ a: Arguments, _ session: String?) throws -> ProjectRegistry.Project {
-        try registry.resolve(a.text("project"), session: session, notes: notes.listNotes)
+        try registry.resolve(a.text("project"), session: session, notes: projectCandidates)
     }
 
-    private func target(_ a: Arguments, _ session: String?) throws -> (id: String, workspace: URL?) {
+    private func projectCandidates() throws -> [NotesClient.Note] {
+        let addresses = Set(try registry.list(notes: []).map(\.address))
+        return try addresses.compactMap { address in
+            do {
+                return try notes.candidate(address)
+            } catch NotesClient.NotesError.accountUnavailable {
+                return nil
+            } catch NotesClient.NotesError.sourceUnavailable {
+                return nil
+            } catch NotesClient.NotesError.noteNotFound(_) {
+                return nil
+            } catch NotesClient.NotesError.ambiguousID {
+                return nil
+            }
+        }
+    }
+
+    private func target(_ a: Arguments, _ session: String?) throws -> (address: NotesClient.Address, workspace: URL?) {
         if let id = a.text("note_id") {
             guard a.text("project") == nil else { throw ToolError.conflict("Use note_id or project, not both.") }
-            return (id, nil)
+            return (.init(noteID: id, accountID: a.text("account_id")), nil)
         }
+        guard !a.has("account_id") else { throw ToolError.conflict("Use account_id with note_id.") }
         let selected = try project(a, session)
-        return (selected.noteID, selected.workspace)
+        return (selected.address, selected.workspace)
     }
 
     private func projects(_ a: Arguments, _ session: String?) throws -> Object {
         let found: [ProjectRegistry.Project]
         var status: Object = [:]
         do {
-            found = try registry.list(notes: notes.listNotes())
+            found = try registry.list(notes: projectCandidates())
         } catch {
             found = try registry.list(notes: [])
             status["notes_metadata_error"] = clip(error.localizedDescription)
@@ -224,47 +157,89 @@ final class MCPTools {
         return status
     }
 
+    private func listNotes(_ a: Arguments, _ session: String?) throws -> Object {
+        let defaultScope = a.has("project") || registry.active(for: session) != nil ? "project" : "notes"
+        let scope = a.text("scope") ?? defaultScope
+        let items: [NotesClient.Note]
+        if scope == "project" {
+            guard !a.has("account_id") else { throw ToolError.conflict("Use account_id only with notes scope.") }
+            items = [try notes.metadata(project(a, session).address)]
+        } else {
+            guard !a.has("project") else { throw ToolError.conflict("Use project only with project scope.") }
+            items = try notes.listNotes(accountID: a.text("account_id"))
+        }
+        var result: Object = ["scope": scope, "total": items.count, "offset": a.int("offset", 0)]
+        result["notes"] = page(items, a, count: 10, result: &result).map { note -> Object in
+            var item: Object = ["note_id": note.id, "title": note.title, "folder": note.folder, "account": note.account]
+            if let accountID = note.accountID { item["account_id"] = accountID }
+            return item
+        }
+        return result
+    }
+
     private func search(_ a: Arguments, _ session: String?) throws -> Object {
         let id = a.text("note_id")
+        let accountID = a.text("account_id")
         let defaultScope = a.text("project") != nil || registry.active(for: session) != nil ? "project" : "notes"
         let scope = a.text("scope") ?? defaultScope
         let selected = scope == "project" || scope == "other_notes" ? try project(a, session) : nil
-        if let id, let selected, scope == "project", id != selected.noteID {
-            throw ToolError.conflict("This note is outside the selected project. Expand the scope only when the user asks.")
-        }
         if a.text("project") != nil, scope == "notes" {
             throw ToolError.conflict("Use project scope with a project argument, or omit that argument for Notes-wide search.")
         }
         let candidates: [NotesClient.Note]
         if scope == "project", let selected {
-            candidates = [.init(id: selected.noteID, title: try notes.readTitle(noteID: selected.noteID), folder: "")]
-        } else if let id {
-            if scope == "other_notes", id == selected?.noteID {
-                throw ToolError.conflict("The selected project is excluded from other_notes.")
+            if let id, id != selected.address.noteID {
+                throw ToolError.conflict("This note is outside the selected project. Expand the scope only when the user asks.")
             }
-            candidates = [.init(id: id, title: try notes.readTitle(noteID: id), folder: "")]
+            let note = accountID != nil && selected.address.accountID == nil
+                ? try notes.metadata(selected.address) : try notes.candidate(selected.address)
+            if let accountID, accountID != note.accountID {
+                throw ToolError.conflict("This account does not match the selected project.")
+            }
+            candidates = [note]
+        } else if let selected, let id, id == selected.address.noteID {
+            let note = try notes.metadata(.init(noteID: id, accountID: accountID))
+            let projectAddress = selected.address.accountID == nil ? try notes.metadata(selected.address).address : selected.address
+            guard note.address != projectAddress else { throw ToolError.conflict("The selected project is excluded from other_notes.") }
+            candidates = [note]
+        } else if let id {
+            candidates = [try notes.candidate(.init(noteID: id, accountID: accountID))]
         } else {
-            candidates = try notes.listNotes().filter { scope != "other_notes" || $0.id != selected?.noteID }
+            candidates = try notes.listCandidates(accountID: accountID).filter { note in
+                guard let selected, note.id == selected.address.noteID else { return true }
+                guard let boundAccount = selected.address.accountID else { return false }
+                return note.accountID != boundAccount
+            }
         }
         let field: NotesSearch.Field = a.text("field") == "title" ? .title : .body
         let request = NotesSearch.Request(
             groups: a.groups.map { $0.components(separatedBy: "|") }, field: field,
             exact: a.flag("exact"), window: a.int("near", 1), hitOffset: a.int("hit_offset", 0)
         )
-        let report = try NotesSearch.search(candidates, request: request, readBody: notes.readBody(noteID:))
+        let report = try NotesSearch.search(candidates, request: request, readBody: notes.readBody)
         var result: Object = [
             "scope": scope, "field": field == .title ? "title" : "body",
             "checked": report.checked, "total": report.total, "complete": report.failures.isEmpty,
             "matched_notes": report.matches.count, "unreadable": report.failures.count
         ]
         if !report.failures.isEmpty {
-            result["failures"] = report.failures.prefix(3).map { ["id": $0.note.id, "error": clip($0.reason)] }
+            result["failures"] = report.failures.prefix(3).map {
+                var failure: Object = ["id": $0.note.id, "error": clip($0.reason)]
+                if let accountID = $0.note.accountID { failure["account_id"] = accountID }
+                return failure
+            }
         }
-        result["matches"] = page(report.matches, a, count: 5, result: &result).map { match -> Object in
+        let matches = page(report.matches, a, count: 5, result: &result)
+        let labels = NotesClient.titleDisambiguators(report.matches.map(\.note))
+        result["matches"] = matches.map { match -> Object in
+            let note = match.note
             var item: Object = [
-                "note_id": match.note.id, "title": clip(match.note.title), "folder": clip(match.note.folder),
+                "note_id": note.id, "title": clip(note.title), "folder": clip(note.folder),
                 "matching_passages": match.count
             ]
+            if let label = labels[note.address] { item["title_disambiguator"] = label }
+            if !note.account.isEmpty { item["account"] = clip(note.account) }
+            if let accountID = note.accountID { item["account_id"] = accountID }
             if let hit = match.hit {
                 item["reference"] = hit.reference
                 item["excerpt"] = hit.excerpt
@@ -289,7 +264,7 @@ final class MCPTools {
         let save = a.flag("save")
         guard inline || save else { throw ToolError.conflict("Set inline=true or save=true.") }
         if save, source.workspace == nil { throw BookDocument.FigureError.workspaceRequired }
-        let book = NotesHTMLParser().parse(try notes.readBody(noteID: source.id), extractingPNG: number)
+        let book = NotesHTMLParser().parse(try notes.readBody(source.address), extractingPNG: number)
         let png = try book.png(for: number)
         if inline, png.count > 8 * 1024 * 1024 { throw ToolError.oversizedImage }
         var info: Object = ["figure": number, "bytes": png.count]
@@ -301,7 +276,7 @@ final class MCPTools {
 
     private func review(_ a: Arguments, _ session: String?) throws -> Object {
         let selected = try project(a, session)
-        let store = SnapshotStore(workspace: selected.workspace, noteID: selected.noteID)
+        let store = SnapshotStore(workspace: selected.workspace, address: selected.address)
         let action = a.text("action")!
         if action != "diff", a.has("offset") || a.has("chars") || a.has("revision") {
             throw ToolError.conflict("Paging options only apply to diff.")
@@ -317,7 +292,7 @@ final class MCPTools {
         if continuing {
             current = try store.load(.current)
         } else {
-            let body = try notes.readBody(noteID: selected.noteID)
+            let body = try notes.readBody(selected.address)
             current = try store.saveCurrent(NotesHTMLParser().parse(body, fingerprintingPNGs: true))
         }
         guard let reviewed else {
@@ -338,9 +313,10 @@ final class MCPTools {
             guard let workspace = source.workspace else { throw ToolError.argument("destination") }
             directory = workspace
         }
-        let note = try notes.readForExport(noteID: source.id)
+        let address = source.workspace == nil && source.address.accountID == nil ? try notes.metadata(source.address).address : source.address
+        let note = try notes.readForExport(address)
         let file = try HTMLExporter.destination(for: note.title, in: directory)
-        let result = try HTMLExporter.export(note.body, title: note.title, to: file, existing: .replaceOwned, noteID: source.id)
+        let result = try HTMLExporter.export(note.body, title: note.title, to: file, existing: .replaceOwned, noteID: address.exportIdentity)
         return ["path": result.file.path, "unavailable_figures": result.unavailableFigures]
     }
 
@@ -383,7 +359,7 @@ final class MCPTools {
         let values: Object
 
         init(_ tool: String, _ values: Object) throws {
-            guard let spec = MCPTools.definitions.first(where: { $0.name == tool }) else { throw ToolError.argument("tool") }
+            guard let spec = MCPToolCatalog.definitions.first(where: { $0.name == tool }) else { throw ToolError.argument("tool") }
             for field in spec.required where values[field] == nil { throw ToolError.argument(field) }
             for (field, value) in values {
                 guard let rule = spec.fields[field] else { throw ToolError.argument(field) }

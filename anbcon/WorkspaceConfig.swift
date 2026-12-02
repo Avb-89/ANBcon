@@ -9,6 +9,14 @@ import Foundation
 
 struct WorkspaceConfig: Codable {
     let noteID: String
+    let accountID: String?
+
+    init(address: NotesClient.Address) {
+        noteID = address.noteID
+        accountID = address.accountID
+    }
+
+    var address: NotesClient.Address { .init(noteID: noteID, accountID: accountID) }
 
     enum ConfigError: LocalizedError {
         case notDirectory(String)
@@ -43,7 +51,7 @@ struct WorkspaceConfig: Codable {
         let file = workspace.appendingPathComponent("config.json")
         let data = try Data(contentsOf: file)
         guard let config = try? JSONDecoder().decode(WorkspaceConfig.self, from: data),
-              !config.noteID.isEmpty else {
+              !config.noteID.isEmpty, config.accountID != "" else {
             throw ConfigError.invalid(file.path)
         }
         return config

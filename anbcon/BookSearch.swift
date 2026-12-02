@@ -51,9 +51,10 @@ enum BookSearch {
             let group: Int
             let text: String
             let range: NSRange
+            let quality: Int
         }
 
-        private let patterns: [NSRegularExpression]
+        private let patterns: [(literal: NSRegularExpression, boundary: NSRegularExpression)]
         var count: Int { patterns.count }
 
         init(_ groups: [[String]], exact: Bool) throws {
@@ -68,18 +69,66 @@ enum BookSearch {
                     .map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
                 let pattern = "(?:\(choices))"
                 let word = #"[\p{L}\p{M}\p{N}_]"#
-                return try NSRegularExpression(
-                    pattern: exact ? "(?<!\(word))\(pattern)(?!\(word))" : pattern, options: .caseInsensitive
+                let boundary = try NSRegularExpression(
+                    pattern: "(?<!\(word))\(pattern)(?!\(word))", options: .caseInsensitive
                 )
+                let literal = exact ? boundary : try NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+                return (literal, boundary)
             }
         }
 
         func evidence(in text: String) -> [Evidence] {
             let string = text as NSString
             let bounds = NSRange(location: 0, length: string.length)
-            return patterns.enumerated().compactMap { index, pattern in
-                guard let match = pattern.firstMatch(in: text, range: bounds) else { return nil }
-                return Evidence(group: index, text: string.substring(with: match.range), range: match.range)
+            let first = patterns.enumerated().compactMap { index, patterns -> Evidence? in
+                guard let literal = patterns.literal.firstMatch(in: text, range: bounds) else { return nil }
+                let wholeWord = literal.range == bounds || patterns.literal === patterns.boundary ? literal
+                    : patterns.boundary.firstMatch(in: text, range: bounds)
+                let range = wholeWord?.range ?? literal.range
+                let quality = range == bounds ? 200 : wholeWord == nil ? 100 : 140
+                return Evidence(group: index, text: string.substring(with: range), range: range, quality: quality)
+            }
+            return closestEvidence(first, in: text, bounds: bounds)
+        }
+
+        private func closestEvidence(_ first: [Evidence], in text: String, bounds: NSRange) -> [Evidence] {
+            guard first.count > 1 else { return first }
+            let starts = first.map(\.range.location)
+            var bestSpan = (starts.max() ?? 0) - (starts.min() ?? 0)
+            guard bestSpan > 0 else { return first }
+
+            var occurrences: [(group: Int, range: NSRange)] = []
+            for item in first {
+                let pattern = patterns[item.group]
+                let regex = item.quality == 100 ? pattern.literal : pattern.boundary
+                if item.quality == 200 {
+                    occurrences.append((item.group, item.range))
+                } else {
+                    regex.enumerateMatches(in: text, range: bounds) { match, _, _ in
+                        if let match { occurrences.append((item.group, match.range)) }
+                    }
+                }
+            }
+            guard occurrences.count > first.count else { return first }
+            occurrences.sort { $0.range.location < $1.range.location }
+            var latest: [Int: NSRange] = [:]
+            var best: [Int: NSRange]?
+            for item in occurrences {
+                latest[item.group] = item.range
+                guard latest.count == first.count,
+                      let start = latest.values.map(\.location).min() else { continue }
+                let span = item.range.location - start
+                if span < bestSpan {
+                    bestSpan = span
+                    best = latest
+                    if span == 0 { break }
+                }
+            }
+            guard let best else { return first }
+            let string = text as NSString
+            return first.map { item in
+                let range = best[item.group] ?? item.range
+                return Evidence(group: item.group, text: string.substring(with: range), range: range, quality: item.quality)
             }
         }
     }

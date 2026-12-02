@@ -20,14 +20,18 @@ struct CLIArguments {
     enum Source {
         case workspace(URL)
         case noteTitle(String)
+        case noteCode(String)
     }
 
     enum Invocation {
         case help
         case mcp
+        case requestNotesAccess
         case run(source: Source, action: Action)
+        case bind(workspace: URL, code: String)
         case snapshots(workspace: URL, action: SnapshotAction)
         case exportHTML(source: Source, directory: URL)
+        case listNotes(accountID: String?, limit: Int?, offset: Int, details: Bool)
         case searchNotes(source: Source?, request: NotesSearch.Request, limit: Int, offset: Int)
         case notesContext(reference: String, radius: Int)
     }
@@ -58,6 +62,7 @@ struct CLIArguments {
         case wordCountRequiresRead
         case wordCountWithSearch
         case notesSearchOptionWithoutSearch
+        case optionRequiresList(String)
         case radiusWithoutContext
         case invalidNear
         case invalidRadius
@@ -66,8 +71,8 @@ struct CLIArguments {
         var errorDescription: String? {
             switch self {
             case .unknown(let argument): "Unknown argument: \(argument)."
-            case .missingSource: "Specify a workspace with -w or a note title with --note."
-            case .conflictingSources: "Use -w or --note, not both."
+            case .missingSource: "Specify a workspace with -w, a note title with --note, or a note ID with -id."
+            case .conflictingSources: "Use -w, --note, or -id as the source. Use -w with -id only to link a workspace."
             case .missingValue(let option): "\(option) requires a value."
             case .duplicate(let option): "Specify \(option) only once."
             case .invalidImageNumber: "--image requires a positive figure number."
@@ -77,13 +82,14 @@ struct CLIArguments {
             case .invalidLimit: "--limit requires a positive number."
             case .invalidOffset: "--offset requires zero or a positive number."
             case .countDoesNotPage: "--limit and --offset do not apply to --count."
-            case .noteRequiresRead: "Use --note with -r, --stats, --search-notes, or --export-html."
+            case .noteRequiresRead: "Use --note or -id with -r, --stats, --search-notes, or --export-html."
             case .snapshotsRequireWorkspace: "Snapshot actions require a workspace (-w)."
             case .chapterRequiresRead: "Use -r with -g or --chapter."
-            case .exportRequiresDirectory: "Exporting with --note requires a directory after --export-html."
+            case .exportRequiresDirectory: "Exporting with --note or -id requires a directory after --export-html."
             case .wordCountRequiresRead: "Use -r with --word-count."
             case .wordCountWithSearch: "--word-count counts all words and cannot be combined with search options."
             case .notesSearchOptionWithoutSearch: "Use --and, --titles, --near, and --hit-offset only with --search-notes."
+            case .optionRequiresList(let option): "Use \(option) only with --list-notes."
             case .radiusWithoutContext: "Use --radius only with --context."
             case .invalidNear: "--near requires a number from 1 to 8."
             case .invalidRadius: "--radius requires a number from 0 to 8."
@@ -98,8 +104,12 @@ struct CLIArguments {
     anbcon \(version) — read, search, and export Apple Notes
 
     Start here
+      Check or request macOS Automation access without reading notes:
+        anbcon init
       Link an empty folder to one note. Pick the note from the menu:
         anbcon -w <path>
+      Link without a menu using the exact code shown by --list-notes:
+        anbcon -w <path> -id 1017
       Replace <path> with your folder; do not type the angle brackets.
       Quote paths, note titles, or queries that contain spaces.
 
@@ -131,6 +141,14 @@ struct CLIArguments {
         anbcon -w <path> -r -sc 'text'
       To show whole-word matches instead of counting them, use -s with --exact.
 
+    List notes (no workspace or search query required)
+      List note codes, titles, creation dates, accounts, and folders without reading note bodies:
+        anbcon --list-notes
+      Include the account, full folder path, IDs, and total:
+        anbcon --list-notes --details
+      List the next ten notes from one account, using its exact Account ID:
+        anbcon --list-notes --account-id '<account-id>' --limit 10 --offset 10
+
     Find information across Notes (no workspace required)
       Find notes by title, accepting either word:
         anbcon --search-notes 'text|alternative' --titles
@@ -144,7 +162,7 @@ struct CLIArguments {
         anbcon --context <reference> --radius 2
       Default: one excerpt per note, two context blocks per side.
       --limit and --offset page notes; they never shorten the scan.
-      --hit-offset 1 shows the second matching passage in each note.
+      --hit-offset 1 shows the second-best passage in each note (default: best).
 
     Save an image or export HTML
       Save figure 3 in the workspace's images folder and open it in Preview:
@@ -169,6 +187,9 @@ struct CLIArguments {
     Work with a note once (no workspace)
       Read by title:
         anbcon --note 'title' -r
+      Read or show stats by the exact code from --list-notes or a full note ID:
+        anbcon -id 1017 -r
+        anbcon -id 1017 --stats
       Search by title and query:
         anbcon --note 'title' -r -s 'text'
       Export by title (the destination folder is required):
@@ -184,8 +205,10 @@ struct CLIArguments {
             return .help
         }
         if arguments == ["--mcp"] { return .mcp }
+        if arguments == ["init"] { return .requestNotesAccess }
 
         var source: Source?
+        var noteCode: String?
         var read = false
         var image: Int?
         var snapshotAction: SnapshotAction?
@@ -197,6 +220,9 @@ struct CLIArguments {
         var countOnly = false
         var wordCount = false
         var stats = false
+        var listNotes = false
+        var listDetails = false
+        var accountID: String?
         var libraryQuery: String?
         var requiredGroups: [String] = []
         var titlesOnly = false
@@ -224,6 +250,9 @@ struct CLIArguments {
                 guard source == nil else { throw ArgumentError.conflictingSources }
                 let path = NSString(string: try nextValue(for: argument)).expandingTildeInPath
                 source = .workspace(URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL)
+            case "-id":
+                guard noteCode == nil else { throw ArgumentError.duplicate(argument) }
+                noteCode = try nextValue(for: argument)
             case "--note":
                 guard source == nil else { throw ArgumentError.conflictingSources }
                 source = .noteTitle(try nextValue(for: argument).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -264,6 +293,22 @@ struct CLIArguments {
             case "--stats":
                 guard !stats else { throw ArgumentError.duplicate(argument) }
                 stats = true
+            case "--list-notes":
+                guard !listNotes else { throw ArgumentError.duplicate(argument) }
+                listNotes = true
+            case "--details":
+                guard !listDetails else { throw ArgumentError.duplicate(argument) }
+                listDetails = true
+            case "--account-id":
+                guard accountID == nil else { throw ArgumentError.duplicate(argument) }
+                accountID = try nextValue(for: argument)
+            case let option where option.hasPrefix("--account-id="):
+                guard accountID == nil else { throw ArgumentError.duplicate("--account-id") }
+                let value = String(option.dropFirst("--account-id=".count))
+                guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ArgumentError.missingValue("--account-id")
+                }
+                accountID = value
             case "--search-notes":
                 guard libraryQuery == nil else { throw ArgumentError.duplicate(argument) }
                 libraryQuery = try nextValue(for: argument)
@@ -317,6 +362,24 @@ struct CLIArguments {
         let otherAction = read || image != nil || query != nil || chapter != nil || countOnly || wordCount
             || snapshotAction != nil || exportHTML
         let libraryOptions = !requiredGroups.isEmpty || titlesOnly || window != nil || hitOffset != nil
+        if let noteCode {
+            if case .workspace(let workspace)? = source {
+                guard !listNotes, !listDetails, accountID == nil, libraryQuery == nil, contextReference == nil,
+                      radius == nil, !libraryOptions, !stats, !otherAction, !exact, limit == nil, offset == nil else {
+                    throw ArgumentError.conflictingActions
+                }
+                return .bind(workspace: workspace, code: noteCode)
+            }
+            guard source == nil else { throw ArgumentError.conflictingSources }
+            source = .noteCode(noteCode)
+        }
+        if listNotes {
+            guard source == nil, libraryQuery == nil, contextReference == nil, radius == nil,
+                  !libraryOptions, !stats, !otherAction, !exact else { throw ArgumentError.conflictingActions }
+            return .listNotes(accountID: accountID, limit: limit, offset: offset ?? 0, details: listDetails)
+        }
+        if accountID != nil { throw ArgumentError.optionRequiresList("--account-id") }
+        if listDetails { throw ArgumentError.optionRequiresList("--details") }
         if let contextReference {
             guard source == nil, libraryQuery == nil, !libraryOptions, !stats, !otherAction, !exact,
                   limit == nil, offset == nil else { throw ArgumentError.conflictingActions }
@@ -360,7 +423,12 @@ struct CLIArguments {
             }
             return .run(source: source, action: .wordCount(chapter: chapter))
         }
-        if case .noteTitle = source, !read { throw ArgumentError.noteRequiresRead }
+        if !read {
+            switch source {
+            case .noteTitle, .noteCode: throw ArgumentError.noteRequiresRead
+            case .workspace: break
+            }
+        }
         if let query {
             guard read else { throw ArgumentError.searchRequiresRead }
             if countOnly, limit != nil || offset != nil { throw ArgumentError.countDoesNotPage }

@@ -15,13 +15,15 @@ struct BookSnapshot: Codable {
 
     let version: Int
     let noteID: String
+    let accountID: String?
     let capturedAt: Date
     let sections: [BookDocument.Section]
     let figures: [Figure]
 
-    init(noteID: String, document: BookDocument) {
+    init(address: NotesClient.Address, document: BookDocument) {
         version = 1
-        self.noteID = noteID
+        noteID = address.noteID
+        accountID = address.accountID
         capturedAt = Date()
         sections = document.sections
         figures = document.figures.map { Figure(number: $0.number, fingerprint: $0.fingerprint) }
@@ -54,7 +56,7 @@ struct SnapshotStore {
     }
 
     let workspace: URL
-    let noteID: String
+    let address: NotesClient.Address
 
     func load(_ slot: Slot) throws -> BookSnapshot {
         guard let snapshot = try read(slot) else { throw StoreError.missing(slot) }
@@ -63,7 +65,7 @@ struct SnapshotStore {
 
     func saveCurrent(_ document: BookDocument) throws -> BookSnapshot {
         _ = try read(.current)
-        let snapshot = BookSnapshot(noteID: noteID, document: document)
+        let snapshot = BookSnapshot(address: address, document: document)
         try save(snapshot, to: .current)
         return snapshot
     }
@@ -88,7 +90,9 @@ struct SnapshotStore {
         }
         guard let snapshot = try? JSONDecoder().decode(BookSnapshot.self, from: data),
               snapshot.version == 1 else { throw StoreError.invalid(file.path) }
-        guard snapshot.noteID == noteID else { throw StoreError.noteMismatch(file.path) }
+        guard snapshot.noteID == address.noteID, snapshot.accountID == address.accountID else {
+            throw StoreError.noteMismatch(file.path)
+        }
         let numbers = snapshot.sections.flatMap(\.blocks).compactMap { block -> Int? in
             if case .figure(let number) = block { return number }
             return nil

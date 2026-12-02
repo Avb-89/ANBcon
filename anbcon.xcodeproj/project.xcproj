@@ -35,7 +35,7 @@
         "CREATE_INFOPLIST_SECTION_IN_BINARY": "YES",
         "INFOPLIST_FILE": "Anbcon-Info.plist",
         "MACOSX_DEPLOYMENT_TARGET": "26.3",
-        "MARKETING_VERSION": "1.0.0",
+        "MARKETING_VERSION": "1.1.0",
         "PRODUCT_BUNDLE_IDENTIFIER": "com.sitis.anbcon",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "SDKROOT": "auto",

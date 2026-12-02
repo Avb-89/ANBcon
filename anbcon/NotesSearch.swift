@@ -40,6 +40,7 @@ enum NotesSearch {
         let count: Int
         let chapters: [ChapterMatches]
         let hit: Hit?
+        fileprivate let score: Int
     }
 
     struct Failure {
@@ -81,6 +82,7 @@ enum NotesSearch {
 
     private struct Anchor: Codable {
         let noteID: String
+        let accountID: String?
         let revision: String
         let section: Int?
         let firstBlock: Int?
@@ -100,7 +102,7 @@ enum NotesSearch {
             encoded += String(repeating: "=", count: (4 - encoded.utf8.count % 4) % 4)
             guard let data = Data(base64Encoded: encoded),
                   let anchor = try? JSONDecoder().decode(Self.self, from: data),
-                  !anchor.noteID.isEmpty,
+                   !anchor.noteID.isEmpty, anchor.accountID != "",
                   Data(base64Encoded: anchor.revision)?.count == 32 else { throw SearchError.invalidReference }
             switch (anchor.section, anchor.firstBlock, anchor.lastBlock) {
             case (nil, nil, nil): break
@@ -113,12 +115,28 @@ enum NotesSearch {
 
     private struct TextBlock {
         let index: Int
-        let text: String
         let evidence: [BookSearch.LiteralGroups.Evidence]
     }
 
+    private struct Passage {
+        let section: Int
+        let firstBlock: Int
+        let lastBlock: Int
+        let ordinal: Int
+        let score: Int
+
+        func outranks(_ other: Passage) -> Bool {
+            score == other.score ? ordinal < other.ordinal : score > other.score
+        }
+    }
+
+    private struct Proof {
+        let block: Int
+        let evidence: BookSearch.LiteralGroups.Evidence
+    }
+
     static func search(
-        _ notes: [NotesClient.Note], request: Request, readBody: (String) throws -> String
+        _ notes: [NotesClient.Note], request: Request, readBody: (NotesClient.Address) throws -> String
     ) throws -> Report {
         guard (1...8).contains(request.window), request.field == .body || request.window == 1 else {
             throw SearchError.invalidWindow
@@ -133,41 +151,46 @@ enum NotesSearch {
                 switch request.field {
                 case .title:
                     let evidence = query.evidence(in: note.title)
-                    guard evidence.count == query.count, let first = evidence.first else { continue }
+                    guard evidence.count == query.count else { continue }
                     let anchor = Anchor(
-                        noteID: note.id, revision: digest(Data(note.title.utf8)),
+                        noteID: note.id, accountID: note.accountID, revision: digest(Data(note.title.utf8)),
                         section: nil, firstBlock: nil, lastBlock: nil
                     )
                     let hit = request.hitOffset == 0 ? Hit(
                         reference: try anchor.reference(), chapter: nil, blockNumber: nil,
-                        excerpt: snippet(note.title, at: first.range.location, width: 220),
+                        excerpt: snippet(note.title, at: focus(evidence), width: 220),
                         terms: evidence.map(\.text)
                     ) : nil
-                    matches.append(Match(note: note, count: 1, chapters: [], hit: hit))
+                    matches.append(Match(note: note, count: 1, chapters: [], hit: hit, score: relevance(evidence)))
                 case .body:
-                    let document = NotesHTMLParser().parse(try readBody(note.id))
+                    let document = NotesHTMLParser().parse(try readBody(note.address))
                     if let match = try bodyMatch(note, document: document, query: query, request: request) {
                         matches.append(match)
                     }
                 }
+            } catch let error as NotesAutomation.AccessError {
+                throw error
             } catch {
                 failures.append(Failure(note: note, reason: error.localizedDescription))
             }
         }
         matches.sort { first, second in
+            if first.score != second.score { return first.score > second.score }
             if first.count != second.count { return first.count > second.count }
             let order = first.note.title.localizedStandardCompare(second.note.title)
-            return order == .orderedSame ? first.note.id < second.note.id : order == .orderedAscending
+            if order != .orderedSame { return order == .orderedAscending }
+            if first.note.id != second.note.id { return first.note.id < second.note.id }
+            return (first.note.accountID ?? "") < (second.note.accountID ?? "")
         }
         return Report(checked: notes.count - failures.count, total: notes.count, failures: failures, matches: matches)
     }
 
     static func readContext(
-        _ reference: String, radius: Int, readNote: (String) throws -> (title: String, body: String)
+        _ reference: String, radius: Int, readNote: (NotesClient.Address) throws -> (title: String, body: String)
     ) throws -> Context {
         guard (0...8).contains(radius) else { throw SearchError.invalidRadius }
         let anchor = try Anchor.decode(reference)
-        let note = try readNote(anchor.noteID)
+        let note = try readNote(.init(noteID: anchor.noteID, accountID: anchor.accountID))
         let document = NotesHTMLParser().parse(note.body)
         guard let sectionIndex = anchor.section, let firstBlock = anchor.firstBlock, let lastBlock = anchor.lastBlock else {
             guard digest(Data(note.title.utf8)) == anchor.revision else { throw SearchError.noteChanged }
@@ -204,7 +227,8 @@ enum NotesSearch {
     ) throws -> Match? {
         var count = 0
         var chapters: [ChapterMatches] = []
-        var hit: Hit?
+        var best: Passage?
+        var passages: [Passage] = []
         for (sectionIndex, section) in document.sections.enumerated() {
             var window: [TextBlock] = []
             let before = count
@@ -215,35 +239,27 @@ enum NotesSearch {
                 case .blank, .figure: continue
                 }
                 let evidence = query.evidence(in: text)
-                window.append(TextBlock(index: index, text: text, evidence: evidence))
+                window.append(TextBlock(index: index, evidence: evidence))
                 if window.count > request.window { window.removeFirst() }
                 guard !evidence.isEmpty else { continue }
 
-                var terms: [Int: String] = [:]
+                var covered = Set<Int>()
                 var first: Int?
                 for position in window.indices.reversed() {
-                    for item in window[position].evidence where terms[item.group] == nil {
-                        terms[item.group] = item.text
-                    }
-                    if terms.count == query.count {
+                    covered.formUnion(window[position].evidence.map(\.group))
+                    if covered.count == query.count {
                         first = position
                         break
                     }
                 }
                 guard let first else { continue }
-                if count == request.hitOffset {
-                    let anchor = Anchor(
-                        noteID: note.id, revision: try revision(of: document),
-                        section: sectionIndex, firstBlock: window[first].index, lastBlock: index
-                    )
-                    let excerpts = window[first...].filter { !$0.evidence.isEmpty }.prefix(3)
-                    let excerpt = excerpts.map { row in
-                        snippet(row.text, at: row.evidence.first?.range.location ?? 0, width: excerpts.count == 1 ? 220 : 90)
-                    }.joined(separator: " / ")
-                    hit = Hit(
-                        reference: try anchor.reference(), chapter: section.chapterHeading, blockNumber: window[first].index + 1,
-                        excerpt: excerpt, terms: terms.keys.sorted().compactMap { terms[$0] }
-                    )
+                let proof = strongestEvidence(window[first...])
+                let score = relevance(proof.map(\.evidence), span: window.count - 1 - first)
+                let passage = Passage(section: sectionIndex, firstBlock: window[first].index, lastBlock: index,
+                                      ordinal: count, score: score)
+                if best.map({ passage.outranks($0) }) ?? true { best = passage }
+                if request.hitOffset > 0 {
+                    passages.append(passage)
                 }
                 count += 1
             }
@@ -251,8 +267,78 @@ enum NotesSearch {
                 chapters.append(ChapterMatches(title: chapter, count: count - before))
             }
         }
-        guard count > 0 else { return nil }
-        return Match(note: note, count: count, chapters: chapters, hit: hit)
+        guard let best else { return nil }
+        let selected: Passage?
+        if request.hitOffset == 0 {
+            selected = best
+        } else if request.hitOffset < passages.count {
+            passages.sort { $0.outranks($1) }
+            selected = passages[request.hitOffset]
+        } else {
+            selected = nil
+        }
+        let hit = try selected.map { try makeHit(for: $0, note: note, document: document, query: query) }
+        let titleEvidence = query.evidence(in: note.title)
+        let titleBonus = relevance(titleEvidence) / 2
+        return Match(note: note, count: count, chapters: chapters, hit: hit, score: best.score + titleBonus)
+    }
+
+    private static func strongestEvidence(_ blocks: ArraySlice<TextBlock>) -> [Proof] {
+        var best: [Int: Proof] = [:]
+        for block in blocks {
+            for item in block.evidence where item.quality > (best[item.group]?.evidence.quality ?? 0) {
+                best[item.group] = Proof(block: block.index, evidence: item)
+            }
+        }
+        return best.keys.sorted().compactMap { best[$0] }
+    }
+
+    private static func relevance(_ evidence: [BookSearch.LiteralGroups.Evidence], span: Int = 0) -> Int {
+        var score = evidence.reduce(0) { $0 + $1.quality }
+        if span == 0, evidence.count > 1 {
+            let starts = evidence.map(\.range.location)
+            if let first = starts.min(), let last = starts.max() {
+                score += max(0, 100 - (last - first))
+            }
+        }
+        return score - span * 10
+    }
+
+    private static func focus(_ evidence: [BookSearch.LiteralGroups.Evidence]) -> Int {
+        evidence.map(\.range.location).min() ?? 0
+    }
+
+    private static func makeHit(
+        for passage: Passage, note: NotesClient.Note, document: BookDocument, query: BookSearch.LiteralGroups
+    ) throws -> Hit {
+        let section = document.sections[passage.section]
+        let blocks = (passage.firstBlock...passage.lastBlock).compactMap { index -> TextBlock? in
+            switch section.blocks[index] {
+            case .text(let text), .heading(let text):
+                return TextBlock(index: index, evidence: query.evidence(in: text))
+            case .blank, .figure:
+                return nil
+            }
+        }
+        let proof = strongestEvidence(blocks[...])
+        let byBlock = Dictionary(grouping: proof, by: \.block)
+        let excerptBlocks = byBlock.keys.sorted { first, second in
+            let a = byBlock[first]?.count ?? 0
+            let b = byBlock[second]?.count ?? 0
+            return a == b ? first < second : a > b
+        }.prefix(3).sorted()
+        let excerpt = excerptBlocks.map { index in
+            let evidence = byBlock[index]?.map(\.evidence) ?? []
+            return snippet(section.blocks[index].plainText, at: focus(evidence), width: excerptBlocks.count == 1 ? 220 : 90)
+        }.joined(separator: " / ")
+        let anchor = Anchor(
+            noteID: note.id, accountID: note.accountID, revision: try revision(of: document),
+            section: passage.section, firstBlock: passage.firstBlock, lastBlock: passage.lastBlock
+        )
+        return Hit(
+            reference: try anchor.reference(), chapter: section.chapterHeading, blockNumber: passage.firstBlock + 1,
+            excerpt: excerpt, terms: proof.map(\.evidence.text)
+        )
     }
 
     static func revision(of document: BookDocument) throws -> String {
