@@ -2,6 +2,23 @@
 
 anbcon — консольная утилита для работы с Apple Notes на macOS. Работает в терминале и как локальный MCP-сервер для ИИ-ассистентов.
 
+### Установка на macOS
+
+Скачать [anbcon](https://github.com/Avb-89/ANBcon/releases/download/v1.0.0/anbcon) или если есть свежую [версию](https://github.com/Avb-89/ANBcon/releases/), открыть терминал и перейти в папку в которую скачали
+```
+cd ~/Downloads
+```
+и можно копипастом вставить эти строчки. он перекинет программу в домашнюю директорию и пропишет пути для zsh чтобы программа вызывалась командой anbcon 
+```
+mkdir -p "$HOME/.local/bin" && cp ./anbcon "$HOME/.local/bin/anbcon" && chmod +x "$HOME/.local/bin/anbcon"
+```
+
+```
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zshrc" && source "$HOME/.zshrc"
+```
+
+При первом обращении к заметкам разреши терминалу управлять Apple Notes. Полный доступ к диску не нужен.
+
 ## Что умеет
 
 ### Искать по заметкам
@@ -26,18 +43,22 @@ MCP-инструмент `list_notes` возвращает структурир�
 
 Сохраняет отдельный рисунок в PNG или всю заметку в HTML с иллюстрациями на своих местах. HTML можно открыть и распечатать в браузере.
 
-### Установка на macOS
+## Имеет MCP (локальный)
 
-```
-mkdir -p "$HOME/.local/bin" && cp ./anbcon "$HOME/.local/bin/anbcon" && chmod +x "$HOME/.local/bin/anbcon"
-```
+функциональность такая же как и cli,
+прописаны дополнительные инструкции для ии
 
+### Подключить
+```json
+JSON{
+  "mcpServers": {
+    "anbcon": {
+      "command": "/Users/твой_юзер/.local/bin/anbcon",
+      "args": ["--mcp"]
+    }
+  }
+}
 ```
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zshrc" && source "$HOME/.zshrc"
-```
-
-Перед обращением к Apple Notes ANBcon проверяет доступ. Если macOS покажет системное окно, нажми «Разрешить» — исходный запрос продолжится. Отдельно запускать `anbcon init` не нужно. Для ручной проверки есть `anbcon init` в терминале и `authorize_notes` в MCP: разрешение для Terminal не подтверждает доступ из другого клиента. Сам запуск MCP-сервера не запрашивает разрешение. Полный доступ к диску не нужен.
-
 ## Где смотреть подробности
 
 ```sh
