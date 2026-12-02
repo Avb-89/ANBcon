@@ -50,7 +50,7 @@ MCP-инструмент `list_notes` возвращает структурир�
 
 ### Подключить
 ```json
-JSON{
+{
   "mcpServers": {
     "anbcon": {
       "command": "/Users/твой_юзер/.local/bin/anbcon",
